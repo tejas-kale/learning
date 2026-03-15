@@ -1,0 +1,308 @@
+# LightGBM: A Highly Efficient Gradient Boosting Decision Tree
+
+**Guolin Ke¹, Qi Meng², Thomas Finley³, Taifeng Wang¹, Wei Chen¹, Weidong Ma¹, Qiwei Ye¹, Tie-Yan Liu¹**
+
+¹Microsoft Research · ²Peking University · ³Microsoft Redmond
+
+*31st Conference on Neural Information Processing Systems (NeurIPS 2017), Long Beach, CA, USA.*
+
+---
+
+## Abstract
+
+Gradient Boosting Decision Tree (GBDT) is a popular machine learning algorithm with effective implementations such as XGBoost and pGBRT. Although many engineering optimisations have been adopted, efficiency and scalability are still unsatisfactory when feature dimension is high and data size is large. The core bottleneck is that for each feature, existing implementations scan all data instances to estimate the information gain of all possible split points.
+
+To tackle this problem, we propose two novel techniques:
+
+- **Gradient-based One-Side Sampling (GOSS):** Exclude data instances with small gradients and use only the rest to estimate information gain. Since instances with larger gradients play a more important role in the computation of information gain, GOSS achieves accurate estimation with much smaller data size.
+- **Exclusive Feature Bundling (EFB):** Bundle mutually exclusive features (features that rarely take non-zero values simultaneously) to reduce the number of features. Finding optimal bundling is NP-hard, but a greedy algorithm achieves a good approximation.
+
+The resulting algorithm, **LightGBM**, speeds up conventional GBDT training by **up to 20×** while achieving almost the same accuracy.
+
+---
+
+## 1. Introduction
+
+GBDT achieves state-of-the-art performance in multi-class classification, click prediction, and learning to rank. With big data, the key challenge is the trade-off between accuracy and efficiency. Conventional implementations enumerate all possible split points on pre-sorted feature values, making computational complexity proportional to both $\#\text{data}$ and $\#\text{features}$.
+
+### Why not simply down-sample?
+
+- Data sampling methods from AdaBoost cannot be applied directly to GBDT — there are **no native sample weights** in GBDT.
+- Feature reduction via PCA or projection pursuit assumes significant feature redundancy, which may not hold.
+
+---
+
+## 2. Preliminaries
+
+### 2.1 GBDT and Its Complexity Analysis
+
+GBDT trains decision trees sequentially, each fitting the negative gradients (residual errors) of the previous model. The most time-consuming part is finding the best split points.
+
+**Two main split-finding algorithms:**
+
+| Algorithm | Description | Drawback |
+|---|---|---|
+| Pre-sorted | Enumerates all split points on sorted feature values | Slow; high memory |
+| **Histogram-based** | Buckets continuous values into discrete bins; builds feature histograms | Used as basis for LightGBM |
+
+### Algorithm 1: Histogram-based Algorithm
+
+```
+Input: I (training data), d (max depth), m (feature dimension)
+
+nodeSet ← {0}                    # tree nodes in current level
+rowSet ← {{0, 1, 2, ...}}        # data indices in tree nodes
+
+for i = 1 to d do:
+    for node in nodeSet do:
+        usedRows ← rowSet[node]
+        for k = 1 to m do:
+            H ← new Histogram()
+            # Build histogram
+            for j in usedRows do:
+                bin ← I.f[k][j].bin
+                H[bin].y += I.y[j]
+                H[bin].n += 1
+            Find best split on histogram H.
+        Update rowSet and nodeSet according to best split points.
+```
+
+**Complexity:**
+- Histogram building: $O(\#\text{data} \times \#\text{feature})$
+- Split-point finding: $O(\#\text{bin} \times \#\text{feature})$
+- Since $\#\text{bin} \ll \#\text{data}$, histogram building dominates.
+- Reducing $\#\text{data}$ or $\#\text{feature}$ will substantially speed up training.
+
+---
+
+## 3. Gradient-based One-Side Sampling (GOSS)
+
+### 3.1 Algorithm Description
+
+**Core insight:** In GBDT, data instances with different gradients play different roles in the computation of information gain. Instances with **larger gradients** (under-trained instances) contribute more to information gain. We should keep those instances and only randomly drop instances with small gradients.
+
+**Problem with naive dropping:** Changing the data distribution hurts model accuracy.
+
+**GOSS solution:**
+1. Sort instances by absolute gradient value (descending).
+2. Keep the top $a \times 100\%$ instances with large gradients → set $A$.
+3. Randomly sample $b \times 100\%$ from the remaining instances → set $B$.
+4. When computing information gain, **amplify** the small-gradient samples by a factor of $\frac{1-a}{b}$ to compensate for the distribution change.
+
+### Algorithm 2: Gradient-based One-Side Sampling
+
+```
+Input: I (training data), d (iterations)
+       a (sampling ratio of large gradient data)
+       b (sampling ratio of small gradient data)
+       loss (loss function), L (weak learner)
+
+models ← {},  fact ← (1 − a) / b
+topN  ← a × len(I),   randN ← b × len(I)
+
+for i = 1 to d do:
+    preds  ← models.predict(I)
+    g      ← loss(I, preds),   w ← {1, 1, ...}
+    sorted ← GetSortedIndices(abs(g))
+    topSet ← sorted[1 : topN]
+    randSet ← RandomPick(sorted[topN : len(I)], randN)
+    usedSet ← topSet ∪ randSet
+    w[randSet] ×= fact          # assign weight fact to small-gradient data
+    newModel ← L(I[usedSet], −g[usedSet], w[usedSet])
+    models.append(newModel)
+```
+
+### 3.2 Theoretical Analysis
+
+**Definition 3.1 — Variance Gain:** For a fixed node with training dataset $O$, the variance gain of splitting feature $j$ at point $d$ is:
+
+$$V_{j|O}(d) = \frac{1}{n_O} \left[ \frac{\left(\sum_{\{x_i \in O : x_{ij} \leq d\}} g_i\right)^2}{n^j_{l|O}(d)} + \frac{\left(\sum_{\{x_i \in O : x_{ij} > d\}} g_i\right)^2}{n^j_{r|O}(d)} \right]$$
+
+where $n_O = \sum \mathbf{1}[x_i \in O]$, and $n^j_{l|O}(d)$, $n^j_{r|O}(d)$ are the counts of instances in the left and right child nodes.
+
+**GOSS estimated variance gain** over subset $A \cup B$:
+
+$$\tilde{V}_j(d) = \frac{1}{n} \left[ \frac{\left(\sum_{x_i \in A_l} g_i + \frac{1-a}{b}\sum_{x_i \in B_l} g_i\right)^2}{n^j_l(d)} + \frac{\left(\sum_{x_i \in A_r} g_i + \frac{1-a}{b}\sum_{x_i \in B_r} g_i\right)^2}{n^j_r(d)} \right] \tag{1}$$
+
+where $A_l = \{x_i \in A : x_{ij} \leq d\}$, $A_r = \{x_i \in A : x_{ij} > d\}$, and similarly for $B_l$, $B_r$.
+
+The coefficient $\frac{1-a}{b}$ normalises the sum of gradients over $B$ back to the size of $A^c$.
+
+**Theorem 3.2 — Approximation Error Bound:**
+
+With probability at least $1 - \delta$:
+
+$$E(d) = |\tilde{V}_j(d) - V_j(d)| \leq C^2_{a,b} \cdot \frac{\ln(1/\delta)}{\max\!\left(\frac{1}{n^j_l(d)}, \frac{1}{n^j_r(d)}\right)} + 2DC_{a,b}\sqrt{\frac{\ln(1/\delta)}{n}} \tag{2}$$
+
+where $C_{a,b} = \frac{1-a}{b} \max_{x_i \in A^c} |g_i|$ and $D = \max(\bar{g}^j_l(d), \bar{g}^j_r(d))$.
+
+**Key implications:**
+1. Asymptotic approximation error: $O\!\left(\frac{1}{n^j_l(d)} + \frac{1}{n^j_r(d)} + \frac{1}{\sqrt{n}}\right)$ — decreases to 0 as $n \to \infty$ for balanced splits.
+2. Random sampling is a special case of GOSS with $a = 0$. GOSS outperforms random sampling when $C_{0,\beta} > C_{a,\beta-a}$, i.e., $\frac{\sqrt{\alpha_a} \cdot a}{\beta} > \frac{\sqrt{1-a}}{\beta - a}$.
+
+---
+
+## 4. Exclusive Feature Bundling (EFB)
+
+### Motivation
+
+High-dimensional data is usually very sparse. Many features are **mutually exclusive** — they rarely take non-zero values simultaneously (e.g., one-hot encoded features). Such features can be safely bundled into a single feature without loss of information.
+
+**Goal:** Reduce $\#\text{feature}$ so that histogram building cost drops from $O(\#\text{data} \times \#\text{feature})$ to $O(\#\text{data} \times \#\text{bundle})$, where $\#\text{bundle} \ll \#\text{feature}$.
+
+**Two sub-problems:**
+1. Which features should be bundled together?
+2. How to construct each bundle?
+
+### 4.1 Which Features to Bundle — Greedy Bundling (Algorithm 3)
+
+**Theorem 4.1:** The problem of partitioning features into the smallest number of exclusive bundles is **NP-hard** (reducible from the graph colouring problem).
+
+**Greedy approximation:**
+1. Build a graph where features are vertices; add a weighted edge between two features weighted by the number of conflicts (simultaneous non-zero values).
+2. Sort features by degree (descending).
+3. Assign each feature to an existing bundle with few conflicts ($\leq K$), or create a new bundle.
+
+### Algorithm 3: Greedy Bundling
+
+```
+Input: F (features), K (max conflict count)
+
+Construct graph G
+searchOrder ← G.sortByDegree()
+bundles ← {},   bundlesConflict ← {}
+
+for i in searchOrder do:
+    needNew ← True
+    for j = 1 to len(bundles) do:
+        cnt ← ConflictCnt(bundles[j], F[i])
+        if cnt + bundlesConflict[i] ≤ K then:
+            bundles[j].add(F[i])
+            needNew ← False
+            break
+    if needNew then:
+        Add F[i] as a new bundle to bundles
+
+Output: bundles
+```
+
+**Complexity:** $O(\#\text{feature}^2)$, processed once before training.
+
+**Efficient alternative ordering:** Sort by count of non-zero values instead of building the graph (similar result since more non-zero values → higher conflict probability).
+
+**Conflict tolerance $\gamma$:** Allowing a small fraction of conflicts (random pollution) affects training accuracy by at most $O([(1-\gamma)n]^{-2/3})$. Small $\gamma$ gives a good balance between accuracy and efficiency.
+
+### 4.2 How to Construct Each Bundle — Merge Exclusive Features (Algorithm 4)
+
+**Key idea:** Since the histogram-based algorithm stores discrete bins, exclusive features can reside in **different bin ranges** by adding offsets. Original feature values remain identifiable from the bundle.
+
+**Example:**
+- Feature A takes values in $[0, 10)$
+- Feature B takes values in $[0, 20)$ → add offset 10 → values become $[10, 30)$
+- Merged bundle covers $[0, 30]$; A and B are recoverable
+
+### Algorithm 4: Merge Exclusive Features
+
+```
+Input: numData (number of data instances)
+       F (one bundle of exclusive features)
+
+binRanges ← {0},   totalBin ← 0
+
+for f in F do:
+    totalBin += f.numBin
+    binRanges.append(totalBin)
+
+newBin ← new Bin(numData)
+
+for i = 1 to numData do:
+    newBin[i] ← 0
+    for j = 1 to len(F) do:
+        if F[j].bin[i] ≠ 0 then:
+            newBin[i] ← F[j].bin[i] + binRanges[j]
+
+Output: newBin, binRanges
+```
+
+**Additional benefit:** EFB also improves **cache hit rate** by increasing spatial locality, since previously isolated sparse features are merged into denser combined features.
+
+---
+
+## 5. Experiments
+
+### Datasets
+
+| Name | #data | #feature | Description | Task | Metric |
+|---|---|---|---|---|---|
+| Allstate | 12M | 4,228 | Sparse | Binary classification | AUC |
+| Flight Delay | 10M | 700 | Sparse | Binary classification | AUC |
+| LETOR | 2M | 136 | Dense | Ranking | NDCG |
+| KDD10 | 19M | 29M | Sparse | Binary classification | AUC |
+| KDD12 | 119M | 54M | Sparse | Binary classification | AUC |
+
+**Experimental settings:** Linux server, 2× E5-2670 v3 CPUs (24 cores total), 256GB RAM, 16 threads.
+
+**Baselines:** XGBoost pre-sorted (`xgb_exa`), XGBoost histogram (`xgb_his`), LightGBM without GOSS and EFB (`lgb_baseline`).
+
+**GOSS parameters used:** $a = b = 0.05$ for Allstate, KDD10, KDD12; $a = b = 0.1$ for Flight Delay and LETOR. $\gamma = 0$ for EFB.
+
+### 5.1 Overall Training Time (seconds per iteration)
+
+| Dataset | xgb_exa | xgb_his | lgb_baseline | EFB only | **LightGBM** |
+|---|---|---|---|---|---|
+| Allstate | 10.85 | 2.63 | 6.07 | 0.71 | **0.28** |
+| Flight Delay | 5.94 | 1.05 | 1.39 | 0.27 | **0.22** |
+| LETOR | 5.55 | 0.63 | 0.49 | 0.46 | **0.31** |
+| KDD10 | 108.27 | OOM | 39.85 | 6.33 | **2.85** |
+| KDD12 | 191.99 | OOM | 168.26 | 20.23 | **12.67** |
+
+**Speed-up vs lgb_baseline:** 21× (Allstate), 6× (Flight Delay), 1.6× (LETOR), 14× (KDD10), 13× (KDD12).
+
+Note: `xgb_his` ran out of memory (OOM) on KDD10 and KDD12.
+
+### 5.2 Overall Accuracy (AUC / NDCG@10)
+
+| Dataset | xgb_exa | xgb_his | lgb_baseline | SGB | **LightGBM** |
+|---|---|---|---|---|---|
+| Allstate | 0.6070 | 0.6089 | 0.6093 | 0.6064 ± 7e-4 | **0.6093 ± 9e-5** |
+| Flight Delay | 0.7601 | 0.7840 | 0.7847 | 0.7780 ± 8e-4 | **0.7846 ± 4e-5** |
+| LETOR | 0.4977 | 0.4982 | 0.5277 | 0.5239 ± 6e-4 | **0.5275 ± 5e-4** |
+| KDD10 | 0.7796 | OOM | 0.78735 | 0.7759 ± 3e-4 | **0.78732 ± 1e-4** |
+| KDD12 | 0.7029 | OOM | 0.7049 | 0.6989 ± 8e-4 | **0.7051 ± 5e-5** |
+
+LightGBM maintains almost identical accuracy to the baselines across all datasets.
+
+### 5.3 GOSS Analysis
+
+- GOSS alone brings **~2× speed-up** using only 10–20% of data.
+- GOSS accuracy is consistently better than Stochastic Gradient Boosting (SGB) at the same sampling ratio (Table 4, LETOR dataset).
+- Note: GOSS retains some full-dataset computations (predictions and gradient calculation), so speed-up is not linearly correlated with the percentage of sampled data.
+
+### 5.4 EFB Analysis
+
+- EFB brings significant speed-up even on top of lgb_baseline which already includes sparse feature optimisations.
+- EFB merges sparse features (one-hot and implicit exclusive features) into denser features → reduces features, improves cache locality, eliminates per-feature nonzero tracking overhead.
+
+---
+
+## 6. Conclusion
+
+LightGBM introduces two novel techniques for GBDT:
+
+| Technique | Targets | Mechanism |
+|---|---|---|
+| **GOSS** | Large $\#\text{data}$ | Keeps large-gradient instances; samples small-gradient instances with compensation weight |
+| **EFB** | Large $\#\text{feature}$ | Bundles mutually exclusive sparse features into single denser features |
+
+Both techniques are theoretically grounded and experimentally validated. LightGBM achieves dramatically better computational speed and memory efficiency than XGBoost and SGB while maintaining near-identical accuracy.
+
+**Future work:** Optimal selection of $a$ and $b$ in GOSS; improving EFB performance for non-sparse high-dimensional data.
+
+---
+
+## References
+
+1. Friedman, J.H. (2001). Greedy function approximation: a gradient boosting machine. *Annals of Statistics*, 1189–1232.
+2. Chen, T. & Guestrin, C. (2016). XGBoost: A scalable tree boosting system. *KDD*, 785–794.
+3. Friedman, J.H. (2002). Stochastic gradient boosting. *Computational Statistics & Data Analysis*, 38(4), 367–378.
+4. Shi, H. (2007). Best-first decision tree learning. PhD thesis, University of Waikato. *(Leaf-wise tree growth strategy)*
